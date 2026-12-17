@@ -273,6 +273,7 @@ roundtable --panel --diff          # report only where the lanes disagree (not w
 roundtable --no-transcript
 roundtable --each --dry-run -           # priced pre-flight: per-lane and panel worst-case cost, no dispatch
 roundtable --each --revise latest:12    # optional second round — see below
+roundtable --mailbus "the brief"        # N live sub-agents conversing on local AgentMailBus
 ```
 
 ### `--dry-run` — priced pre-flight, no dispatch
@@ -497,6 +498,38 @@ roundtable --lanes HAL9000,SHODAN,Cortana --discuss seed.json "the split to sett
 closings), `discussion` (every turn: `turn`, `pass`, `alias`, `lane`, `answer`,
 `seconds`, `cost`), `aliases` (letter → lane, so the anonymity is auditable),
 `parent` (the seed transcripts, `[]` for `new`), `round`, `mode: discuss`.
+
+### `--mailbus` — live sub-agents conversing on local `AgentMailBus`
+
+(`--bus` is an alias; the two are the same flag.)
+
+Where `--discuss` keeps one sequential request in flight in a single process,
+`--mailbus` spawns `N` live `--bus-worker` sub-agent processes (`http`, `cli`,
+or `acp`), each opening a private `dsh` inbox socket and registering on the
+local [`AgentMailBus`](https://github.com/AKC-CCP/AgentMailBus) relay so the
+agents message and broadcast to one another directly over the bus across
+`--bus-turns` passes (default `2`) before writing `HOLD` / `REVISE` closings.
+
+```console
+roundtable --mailbus "the brief"
+roundtable --mailbus --bus-turns 3 "the brief"
+roundtable --mailbus --mailbus-seed latest:12 "focus on the split"
+roundtable --mailbus --bus-socket /path/to/relay.sock --bus-registry /path/to/sessions "..."
+roundtable --mailbus --dry-run -
+```
+
+- **Safety & lifecycle:** `cli` and `acp` workers start with `SCRUB_ENV` applied,
+  per-lane `http` keys pass only over the worker's `stdin` (never `argv` or disk),
+  a parent Unix gate enforces per-vendor `concurrency` and `rpm` across workers,
+  and every worker runs in `start_new_session=True` with `killpg` teardown and
+  binding cleanup on exit, timeout, or failure.
+- **Fail-fast relay check:** if the local `AgentMailBus` relay socket
+  (`$AGENTMAILBUS_SOCKET`, else `~/.local/share/agentmailbus/relay.sock`) is
+  unreachable, `--mailbus` aborts before dispatching or spending.
+- **Transcripts:** saved with `mode: "mailbus"`, `bus_messages`, `mailbus`,
+  `aliases`, `parent`, `round`, `results`, and `spend`, so a `--mailbus` run
+  can seed `--revise`, `--synthesize`, or `--discuss`. Agreement after bus
+  deliberation is persuasion, not independent convergence.
 
 ## Tests
 

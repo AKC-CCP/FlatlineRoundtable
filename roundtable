@@ -43,6 +43,9 @@ Usage:
     roundtable --discuss latest:12 --discuss-rounds 3 "focus on the cost claims"
     cat brief.md | roundtable --discuss new -   start cold, no blind round
     roundtable --converse latest:12        the same flag, by its other name
+    roundtable --mailbus "the brief"       spawn N live sub-agents on local
+                                           AgentMailBus to talk directly
+    roundtable --mailbus --mailbus-seed latest:12 --bus-turns 3
     roundtable --each --dry-run -          priced pre-flight: per-lane and panel
                                            worst-case cost without dispatching
                                            (may dial out to load prices; #81).
@@ -82,10 +85,12 @@ import concurrent.futures as cf
 import contextlib
 import datetime as dt
 import email.utils
+import fcntl
 import getpass
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -105,7 +110,7 @@ from pathlib import Path
 
 # Semantic version. Bump it in the PR that changes behaviour: patch for a fix,
 # minor for a new flag or mode, major for a change that breaks a caller.
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 TRANSCRIPT_DIR = Path.home() / ".local" / "share" / "flatline-roundtable" / "transcripts"
 RUN_ID_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
@@ -377,7 +382,8 @@ def cmd_dry_run(a, cfg, lanes, est_prompt, prices, calib, defaults,
     """
     retries = int(cfg.get("retries", 1))
     attempts = 1 + max(0, retries)
-    discuss_factor = (a.discuss_rounds + 1) if a.discuss else 1
+    discuss_factor = ((a.discuss_rounds + 1) if a.discuss else
+                      (a.bus_turns + 1) if a.mailbus else 1)
 
     # Per-lane breakdown. `estimate_run` collapses to a total; the dry-run
     # user wants to see which lane is the driver and whether any are unpriced.
@@ -436,7 +442,8 @@ def cmd_dry_run(a, cfg, lanes, est_prompt, prices, calib, defaults,
     else:
         synthesis = None
 
-    passes = (a.discuss_rounds + 1) if a.discuss else None
+    passes = ((a.discuss_rounds + 1) if a.discuss else
+              (a.bus_turns + 1) if a.mailbus else None)
     budget = a.max_spend if a.max_spend is not None else cfg.get("budget_usd")
     unpriced = [l["name"] for l in lanes if not lane_price_known(l, prices)]
     # `would_exceed_budget` is the same comparison the gate dies on: priced
@@ -449,7 +456,8 @@ def cmd_dry_run(a, cfg, lanes, est_prompt, prices, calib, defaults,
 
     if a.json:
         out = {
-            "mode": ("discuss" if a.discuss else
+            "mode": ("mailbus" if a.mailbus else
+                     "discuss" if a.discuss else
                      "revise" if a.revise else
                      "panel" if a.panel else "each"),
             "lanes": per_lane,
@@ -483,7 +491,8 @@ def cmd_dry_run(a, cfg, lanes, est_prompt, prices, calib, defaults,
         s = "reader" if n == 1 else "readers"
         print(f"  synthesis ({n} {s}): ${synthesis['cost']:.4f}")
     if passes is not None:
-        print(f"  discuss passes: {passes}")
+        label = "mailbus passes" if a.mailbus else "discuss passes"
+        print(f"  {label}: {passes}")
     if budget is not None:
         if would_exceed is None:
             verdict = "cannot tell — unpriced lanes; budget not yet binding"
@@ -3814,6 +3823,1173 @@ def run_discussion(lanes: list[dict], brief: str, prior: dict | None,
     return thread, closings
 
 
+# --------------------------------------------------------------------------- #
+# mailbus mode (live sub-agents on local AgentMailBus)
+# --------------------------------------------------------------------------- #
+BUS_CTRL_PREFIX = "__ROUNDTABLE_BUS_CTRL__:"
+BUS_NAME_CLEAN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+BUS_DIRECTIVE_RE = re.compile(
+    r"^(SEND\s+([A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*)|BROADCAST)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+BUS_MAX_TEXT = 30000
+
+BUS_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "send_message",
+            "description": (
+                "Send a direct message over AgentMailBus to one peer agent "
+                "(by its bus name, lane name, or panelist letter)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "Peer bus name, lane name, or panelist letter."},
+                    "text": {"type": "string", "description": "Message body to send."},
+                },
+                "required": ["to", "text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "broadcast",
+            "description": "Send a message over AgentMailBus to every peer panelist in this run.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Message body to broadcast to all peers."},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+]
+
+BUS_TURN_PROMPT = """This is a live AgentMailBus deliberation between {n} agents.
+Your bus name is `{bus_name}` (you are PANELIST {me}). Pass {pas} of {passes}.
+
+Peers in this room:
+{peers_list}
+
+Deliver your thoughts to peers using the `send_message` / `broadcast` tools (or if tools are
+unavailable, prefix lines with `SEND <bus_name>: ...` or `BROADCAST: ...`, or reply plainly to
+broadcast to all peers). Keep messages focused and under {words} words.
+
+A fact first introduced in this discussion -- not in the brief, not in an opening -- is a claim,
+not evidence, until its source is cited: a file and line, a command that was run, or a document.
+Do not build on an unsourced claim; ask for its source.
+{extra}
+--- THE BRIEF ---
+{brief}
+
+--- OPENING POSITIONS ---
+{openings}
+
+--- BUS MESSAGES RECEIVED SO FAR ---
+{inbox}"""
+
+BUS_CLOSING_PROMPT = """The AgentMailBus deliberation is complete. Your bus name is `{bus_name}` (PANELIST {me}).
+Give your standalone closing position on the brief.
+
+Open your reply with exactly one word on its own line: HOLD or REVISE,
+relative to your opening position (NEW if you gave none). Your closing
+REPLACES your opening, so it must stand alone. If you REVISE, name the
+argument that moved you and the agent/panelist it came from. If you HOLD,
+answer the strongest point made against you instead of restating yourself.
+
+A fact first introduced in the bus discussion is a claim, not evidence,
+until its source is cited. Do not let an unsourced claim carry your closing.
+{extra}
+--- THE BRIEF ---
+{brief}
+
+--- OPENING POSITIONS ---
+{openings}
+
+--- BUS MESSAGES RECEIVED ---
+{inbox}"""
+
+
+def agentmailbus_data_dir() -> Path:
+    """Match AgentMailBus's `$XDG_DATA_HOME/agentmailbus` resolution."""
+    raw = os.environ.get("XDG_DATA_HOME", "")
+    base = os.path.expanduser(raw) if raw == "~" or raw.startswith("~/") else raw
+    if base.startswith("//"):
+        base = "/" + base.lstrip("/")
+    if not os.path.isabs(base) or ".." in base.split("/"):
+        base = os.path.expanduser("~/.local/share")
+    return Path(base) / "agentmailbus"
+
+
+def default_bus_socket(override: Path | None = None) -> Path:
+    if override is not None:
+        return override.expanduser()
+    env = os.environ.get("AGENTMAILBUS_SOCKET", "").strip()
+    if env:
+        return Path(env).expanduser()
+    return agentmailbus_data_dir() / "relay.sock"
+
+
+def default_bus_registry(override: Path | None = None) -> Path:
+    if override is not None:
+        return override.expanduser()
+    env = os.environ.get("AGENTMAILBUS_REGISTRY", "").strip()
+    if env:
+        return Path(env).expanduser()
+    return agentmailbus_data_dir() / "sessions"
+
+
+def bus_rpc(sock_path: Path, payload: dict, timeout: float = 30.0) -> dict:
+    """Send one newline-delimited JSON RPC request to the local AgentMailBus relay."""
+    wire = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+        sock.sendall(wire)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    if not buf:
+        return {"ok": False, "error": "no-reply"}
+    return json.loads(buf.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
+
+
+def bus_name_for(prefix: str, lane_name: str, used: set[str]) -> str:
+    """Valid AgentMailBus agent name (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)."""
+    slug = BUS_NAME_CLEAN_RE.sub("-", lane_name.lower()).strip("._-") or "lane"
+    base = f"{prefix}-{slug}"[:64].rstrip("._-")
+    candidate = base
+    n = 2
+    while candidate in used:
+        suffix = f"-{n}"
+        candidate = base[:64 - len(suffix)].rstrip("._-") + suffix
+        n += 1
+    used.add(candidate)
+    return candidate
+
+
+@contextlib.contextmanager
+def _bus_registry_lock(registry: Path, timeout: float = 10.0):
+    registry.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = registry / ".lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    deadline = time.monotonic() + timeout
+    locked = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("AgentMailBus session registry lock timed out") from None
+                time.sleep(0.05)
+            except OSError:
+                break
+        yield locked
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def bus_save_binding(registry: Path, binding: dict) -> Path:
+    """Atomically register a `dsh` session binding file in AgentMailBus's registry."""
+    name = binding["name"]
+    with _bus_registry_lock(registry, timeout=10.0):
+        path = registry / f"{name}.json"
+        fd, tmp = tempfile.mkstemp(dir=str(registry), prefix=f".{name}.json.", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(binding, indent=2) + "\n")
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return path
+
+
+def bus_remove_binding(path: Path | None, binding: dict | None) -> None:
+    """Remove our own binding only if another process hasn't replaced it."""
+    if path is None or binding is None:
+        return
+    try:
+        with _bus_registry_lock(path.parent, timeout=1.0):
+            _unlink_if_same_binding(path, binding)
+    except TimeoutError:
+        pass
+    except OSError:
+        _unlink_if_same_binding(path, binding)
+
+
+def _unlink_if_same_binding(path: Path, binding: dict) -> None:
+    try:
+        cur = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(cur, dict):
+        return
+    if all(cur.get(k) == binding.get(k) for k in ("harness", "pid", "wake", "socket", "server")):
+        path.unlink(missing_ok=True)
+
+
+class BusInboxServer:
+    """Unix-socket `dsh` inbox receiving delivered frames from AgentMailBus."""
+
+    def __init__(self) -> None:
+        self.workdir = Path(tempfile.mkdtemp(prefix="roundtable-bus-"))
+        os.chmod(self.workdir, 0o700)
+        self.sock_path = self.workdir / "inbox.sock"
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o600)
+        self.srv.listen(32)
+        self.srv.settimeout(0.25)
+        self.queue: queue.Queue[dict] = queue.Queue()
+        self._seen_ids: set[str] = set()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                buf = b""
+                while not self._stop.is_set():
+                    try:
+                        chunk = conn.recv(65536)
+                    except (TimeoutError, OSError):
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        self._ingest(raw_line)
+                if buf.strip():
+                    self._ingest(buf)
+
+    def _ingest(self, raw: bytes) -> None:
+        try:
+            frame = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            return
+        if not isinstance(frame, dict):
+            return
+        mid = frame.get("id")
+        if isinstance(mid, str) and mid:
+            if mid in self._seen_ids:
+                return
+            self._seen_ids.add(mid)
+        self.queue.put(frame)
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+
+class _VendorGateServer:
+    """Shares parent `sems` and `pacers` across live worker subprocesses.
+
+    Holding the Unix connection open across one model call guarantees the
+    semaphore slot is released even if the worker is SIGKILLed mid-request.
+    """
+
+    def __init__(self, sems: dict[str, threading.Semaphore],
+                 pacers: dict[str, Pacer]) -> None:
+        self.sems = sems
+        self.pacers = pacers
+        self.workdir = Path(tempfile.mkdtemp(prefix="roundtable-gate-"))
+        os.chmod(self.workdir, 0o700)
+        self.sock_path = self.workdir / "gate.sock"
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o600)
+        self.srv.listen(64)
+        self.srv.settimeout(0.25)
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=self._handle, args=(conn,), daemon=True)
+            self._threads.append(t)
+            t.start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        sem = None
+        acquired = False
+        try:
+            with conn:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\n" not in buf and not self._stop.is_set():
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                key = req["key"]
+                deadline = req.get("deadline")
+                paced_s = None
+                if deadline and time.time() > deadline:
+                    conn.sendall(b'{"ok":false,"error":"global deadline passed before dispatch"}\n')
+                    return
+                pacer = self.pacers.get(key)
+                if pacer:
+                    paced_s = round(pacer.wait(), 2)
+                    if deadline and time.time() > deadline:
+                        conn.sendall(b'{"ok":false,"error":"global deadline passed while pacing"}\n')
+                        return
+                sem = self.sems.get(key)
+                if sem is not None:
+                    slot_wait = (deadline - time.time()) if deadline else None
+                    if slot_wait is not None and slot_wait <= 0:
+                        conn.sendall(b'{"ok":false,"error":"global deadline passed before dispatch"}\n')
+                        return
+                    ok = sem.acquire(timeout=slot_wait) if slot_wait is not None else sem.acquire()
+                    if not ok:
+                        conn.sendall(b'{"ok":false,"error":"global deadline passed waiting for a vendor slot"}\n')
+                        return
+                    acquired = True
+                reply = {"ok": True}
+                if paced_s is not None:
+                    reply["paced_s"] = paced_s
+                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                conn.settimeout(0.5)
+                while not self._stop.is_set():
+                    try:
+                        if not conn.recv(64):
+                            break
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+        except (OSError, ValueError, KeyError):
+            pass
+        finally:
+            if acquired and sem is not None:
+                sem.release()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self._accept_thread.join(timeout=2.0)
+        for t in self._threads:
+            t.join(timeout=1.0)
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _vendor_gate_hold(gate_sock: Path, vendor_key: str, deadline: float | None):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(max(30.0, (deadline - time.time() + 5.0) if deadline else 600.0))
+        conn.connect(str(gate_sock))
+        conn.sendall((json.dumps({"key": vendor_key, "deadline": deadline}) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise RuntimeError("vendor gate closed unexpectedly")
+            buf += chunk
+        resp = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "vendor gate refused")
+        yield resp.get("paced_s")
+
+
+def _bus_send_with_retry(relay_sock: Path, sender: str, recipient: str,
+                         text: str, timeout: float = 30.0) -> dict:
+    """Send over AgentMailBus using one stable message UUID across transient retries."""
+    body = text if len(text) <= BUS_MAX_TEXT else (
+        text[:BUS_MAX_TEXT - 48] + "\n...[truncated to 30000 chars for mailbus]"
+    )
+    mid = str(uuid.uuid4())
+    payload = {
+        "op": "send",
+        "id": mid,
+        "from": sender,
+        "to": recipient,
+        "text": body,
+        "priority": "next",
+    }
+    for attempt in range(6):
+        res = bus_rpc(relay_sock, payload, timeout=timeout)
+        if res.get("ok"):
+            return res
+        err = str(res.get("error") or "send-failed")
+        if err in ("not-registered", "no-answer", "in-flight", "broker-down") and attempt < 5:
+            time.sleep(0.3)
+            continue
+        reason = str(res.get("reason") or "")
+        detail = f"{err} ({reason})" if reason else err
+        raise RuntimeError(f"AgentMailBus send failed ({sender} -> {recipient}): {detail}")
+    raise RuntimeError(f"AgentMailBus send failed ({sender} -> {recipient})")
+
+
+def _resolve_bus_targets(target: str, peers: list[dict],
+                         alias_to_bus: dict[str, str]) -> list[str]:
+    out: list[str] = []
+    for part in target.split(","):
+        clean = part.strip()
+        if not clean:
+            continue
+        if clean in ("*", "all", "ALL", "everyone"):
+            for p in peers:
+                if p["bus_name"] not in out:
+                    out.append(p["bus_name"])
+            continue
+        low = clean.lower()
+        if low in alias_to_bus:
+            if alias_to_bus[low] not in out:
+                out.append(alias_to_bus[low])
+            continue
+        if low.startswith("panelist "):
+            key = low.split(None, 1)[1].strip()
+            if key in alias_to_bus and alias_to_bus[key] not in out:
+                out.append(alias_to_bus[key])
+            continue
+        for p in peers:
+            if low in (p["bus_name"].lower(), p["lane"].lower()) and p["bus_name"] not in out:
+                out.append(p["bus_name"])
+    return out
+
+
+def parse_bus_actions(text: str, tool_calls: list[dict], peers: list[dict]) -> list[tuple[list[str], str, str]]:
+    """Turn model tool calls or text directives into `(recipients, body, kind)` sends."""
+    alias_to_bus = {p["alias"].lower(): p["bus_name"] for p in peers}
+    all_peers = [p["bus_name"] for p in peers]
+    actions: list[tuple[list[str], str, str]] = []
+    for tc in tool_calls:
+        fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+        name = fn.get("name")
+        raw_args = fn.get("arguments")
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+        except ValueError:
+            continue
+        if not isinstance(args, dict):
+            continue
+        body = str(args.get("text") or "").strip()
+        if not body:
+            continue
+        if name == "broadcast":
+            actions.append((all_peers, body, "broadcast"))
+        elif name == "send_message":
+            targets = _resolve_bus_targets(str(args.get("to") or ""), peers, alias_to_bus)
+            actions.append((targets or all_peers, body, "send" if targets else "broadcast"))
+    if actions:
+        return actions
+
+    cur_kind = None
+    cur_targets: list[str] = []
+    cur_lines: list[str] = []
+
+    def flush():
+        nonlocal cur_kind, cur_targets, cur_lines
+        body = "\n".join(cur_lines).strip()
+        if cur_kind and body:
+            actions.append((cur_targets or all_peers, body, cur_kind))
+        cur_kind, cur_targets, cur_lines = None, [], []
+
+    for line in (text or "").splitlines():
+        m = BUS_DIRECTIVE_RE.match(line.strip())
+        if m:
+            flush()
+            if m.group(1).upper().startswith("SEND"):
+                resolved = _resolve_bus_targets(m.group(2), peers, alias_to_bus)
+                cur_kind = "send" if resolved else "broadcast"
+                cur_targets = resolved or all_peers
+            else:
+                cur_kind = "broadcast"
+                cur_targets = all_peers
+            if m.group(3).strip():
+                cur_lines.append(m.group(3).strip())
+        elif cur_kind is not None:
+            cur_lines.append(line)
+    flush()
+    if not actions and (text or "").strip():
+        actions.append((all_peers, text.strip(), "broadcast"))
+    return actions
+
+
+def http_bus_turn(lane: dict, prompt: str, key: str | None, retries: int,
+                  use_tools: bool = True) -> dict:
+    """Single HTTP completion for a bus turn, optionally offering send/broadcast tools."""
+    messages = (
+        ([{"role": "system", "content": lane["personality"]}] if lane.get("personality") else [])
+        + [{"role": "user", "content": prompt}]
+    )
+    url = lane["base_url"].rstrip("/") + "/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    ctx = tls_context(lane)
+
+    attempt = 0
+    tools_enabled = use_tools
+    while True:
+        body = {
+            "model": lane["model"],
+            "max_tokens": lane.get("max_tokens", 2000),
+            "messages": messages,
+        }
+        if tools_enabled:
+            body["tools"] = BUS_TOOLS
+        if lane.get("temperature") is not None:
+            body["temperature"] = lane["temperature"]
+        body.update(lane.get("extra_body") or {})
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=lane.get("timeout", 300), context=ctx) as r:
+                data = json.load(r)
+            if "error" in data:
+                if attempt < retries:
+                    attempt += 1
+                    time.sleep(RETRY_BACKOFF * attempt)
+                    continue
+                raise RuntimeError(str(data["error"])[:300])
+            choice = data["choices"][0]
+            msg = choice["message"]
+            tcs = msg.get("tool_calls") or []
+            answer = (msg.get("content") or "").strip()
+            finish = choice.get("finish_reason")
+            if not answer and not tcs and attempt < retries:
+                attempt += 1
+                time.sleep(RETRY_BACKOFF * attempt)
+                continue
+            if not answer and not tcs and finish == "length":
+                raise RuntimeError(
+                    "no answer — every attempt spent its whole token budget on "
+                    "reasoning; raise max_tokens for this lane"
+                )
+            return {
+                "answer": answer,
+                "tool_calls": tcs,
+                "finish_reason": finish,
+                "served_by": data.get("provider"),
+                "usage": data.get("usage"),
+            }
+        except urllib.error.HTTPError as e:
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            transient = e.code >= 500 or e.code == 429
+            try:
+                err_body = b"" if transient and attempt < retries else e.read()[:200]
+            finally:
+                e.close()
+            if tools_enabled and e.code in (400, 422):
+                tools_enabled = False
+                continue
+            if transient and attempt < retries:
+                attempt += 1
+                wait = parse_retry_after(retry_after)
+                time.sleep(min(wait, RETRY_AFTER_CAP) if wait is not None
+                           else RETRY_BACKOFF * attempt)
+                continue
+            raise RuntimeError(f"HTTP {e.code}: {err_body.decode(errors='replace')}") from None
+        except urllib.error.URLError as e:
+            if attempt < retries:
+                attempt += 1
+                time.sleep(RETRY_BACKOFF * attempt)
+                continue
+            raise RuntimeError(f"connection failed: {e.reason}") from None
+        except TimeoutError:
+            raise RuntimeError(f"timed out after {lane.get('timeout', 300)}s") from None
+
+
+def render_bus_inbox(messages: list[dict]) -> str:
+    if not messages:
+        return "(no peer messages received yet -- you open on the bus)"
+    lines = []
+    for m in messages:
+        kind = "broadcast" if m.get("broadcast") else "direct"
+        lines.append(f"[{m['from']} ({kind})]:\n{m['text']}")
+    return "\n\n".join(lines)
+
+
+def _format_peers_list(peers: list[dict]) -> str:
+    return "\n".join(
+        f"- `{p['bus_name']}` (PANELIST {p['alias']}, lane {p['lane']})"
+        for p in peers
+    )
+
+
+def build_bus_turn_prompt(bus_name: str, me: str, peers: list[dict], brief: str,
+                          openings: str, inbox_msgs: list[dict], pas: int,
+                          passes: int, focus: str = "") -> str:
+    extra = f"\n--- ADDITIONAL FOCUS ---\n{focus}\n" if focus else ""
+    return BUS_TURN_PROMPT.format(
+        n=len(peers) + 1, bus_name=bus_name, me=me, pas=pas, passes=passes,
+        peers_list=_format_peers_list(peers), words=DISCUSS_WORDS, extra=extra,
+        brief=brief, openings=openings, inbox=render_bus_inbox(inbox_msgs),
+    )
+
+
+def build_bus_closing_prompt(bus_name: str, me: str, brief: str, openings: str,
+                             inbox_msgs: list[dict], focus: str = "") -> str:
+    extra = f"\n--- ADDITIONAL FOCUS ---\n{focus}\n" if focus else ""
+    return BUS_CLOSING_PROMPT.format(
+        bus_name=bus_name, me=me, extra=extra, brief=brief,
+        openings=openings, inbox=render_bus_inbox(inbox_msgs),
+    )
+
+
+def _drain_bus_inbox(inbox_q: queue.Queue, coord_name: str,
+                     peer_mail: list[dict], ctrl_q: list[dict]) -> None:
+    while True:
+        try:
+            frame = inbox_q.get_nowait()
+        except queue.Empty:
+            break
+        text = str(frame.get("text") or "")
+        if frame.get("from") == coord_name and text.startswith(BUS_CTRL_PREFIX):
+            try:
+                ctrl_q.append(json.loads(text[len(BUS_CTRL_PREFIX):]))
+            except ValueError:
+                pass
+        else:
+            peer_mail.append(frame)
+
+
+def run_bus_worker() -> int:
+    """Entrypoint for a live `--bus-worker` sub-agent process."""
+    cfg = json.loads(sys.stdin.read())
+    lane = cfg["lane"]
+    key = cfg.get("key")
+    bus_name = cfg["bus_name"]
+    coord_name = cfg["coord_name"]
+    alias = cfg["alias"]
+    peers = cfg["peers"]
+    brief = cfg["brief"]
+    openings = cfg["openings"]
+    focus = cfg.get("focus") or ""
+    relay_sock = Path(cfg["relay_socket"])
+    registry_dir = Path(cfg["registry_dir"])
+    gate_sock = Path(cfg["gate_socket"])
+    retries = int(cfg.get("retries", 1))
+    deadline = cfg.get("deadline")
+    pin, pout = tuple(cfg.get("prices") or (0.0, 0.0))
+    vendor_key = lane.get("vendor") or lane["name"]
+
+    stop_flag = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stop_flag.set())
+
+    inbox: BusInboxServer | None = None
+    binding: dict | None = None
+    binding_path: Path | None = None
+
+    def emit(obj: dict) -> None:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    def call_model(prompt: str, allow_tools: bool) -> tuple[dict, float]:
+        started = time.time()
+        with _vendor_gate_hold(gate_sock, vendor_key, deadline) as paced_s:
+            budget_s = lane.get("timeout", 300)
+            if deadline:
+                budget_s = min(budget_s, deadline - time.time())
+                if budget_s <= 0:
+                    raise RuntimeError("global deadline passed before dispatch")
+            bounded = {**lane, "timeout": budget_s}
+            if lane["harness"] == "acp":
+                out = acp_lane(bounded, prompt)
+            elif lane["harness"] == "cli":
+                out = cli_lane(bounded, prompt)
+            else:
+                out = http_bus_turn(bounded, prompt, key, retries, use_tools=allow_tools)
+            if paced_s is not None:
+                out["paced_s"] = paced_s
+        return out, round(time.time() - started, 1)
+
+    def calc_cost(out: dict) -> float | None:
+        u = out.get("usage") or {}
+        if (pin or pout) and u:
+            return round((u.get("prompt_tokens") or 0) * pin + (u.get("completion_tokens") or 0) * pout, 6)
+        return None
+
+    try:
+        inbox = BusInboxServer()
+        binding = {
+            "name": bus_name,
+            "harness": "dsh",
+            "pid": os.getpid(),
+            "wake": "",
+            "socket": str(inbox.sock_path),
+            "server": os.getpid(),
+        }
+        binding_path = bus_save_binding(registry_dir, binding)
+        emit({"event": "bound", "bus_name": bus_name})
+
+        peer_mail: list[dict] = []
+        ctrl_q: list[dict] = []
+        had_error = False
+
+        while not stop_flag.is_set():
+            _drain_bus_inbox(inbox.queue, coord_name, peer_mail, ctrl_q)
+            if not ctrl_q:
+                try:
+                    frame = inbox.queue.get(timeout=0.2)
+                    text = str(frame.get("text") or "")
+                    if frame.get("from") == coord_name and text.startswith(BUS_CTRL_PREFIX):
+                        ctrl_q.append(json.loads(text[len(BUS_CTRL_PREFIX):]))
+                    else:
+                        peer_mail.append(frame)
+                except (queue.Empty, ValueError):
+                    continue
+                _drain_bus_inbox(inbox.queue, coord_name, peer_mail, ctrl_q)
+
+            while ctrl_q and not stop_flag.is_set():
+                ctrl = ctrl_q.pop(0)
+                op = ctrl.get("op")
+                if op == "pass":
+                    pas = int(ctrl["pass"])
+                    passes = int(ctrl["passes"])
+                    prompt = build_bus_turn_prompt(
+                        bus_name, alias, peers, brief, openings, peer_mail, pas, passes, focus
+                    )
+                    try:
+                        out, secs = call_model(prompt, allow_tools=(lane["harness"] == "http"))
+                        actions = parse_bus_actions(
+                            out.get("answer") or "", out.get("tool_calls") or [], peers
+                        )
+                        sent_records = []
+                        for recipients, body, kind in actions:
+                            for dest in recipients:
+                                _bus_send_with_retry(relay_sock, bus_name, dest, body)
+                            sent_records.append({"to": recipients, "kind": kind, "text": body})
+                        emit({
+                            "event": "turn",
+                            "pass": pas,
+                            "bus_name": bus_name,
+                            "lane": lane["name"],
+                            "alias": alias,
+                            "sent": sent_records,
+                            "seconds": secs,
+                            "cost": calc_cost(out),
+                            "usage": out.get("usage"),
+                            "served_by": out.get("served_by"),
+                            "error": None if sent_records else "produced no output",
+                        })
+                        if not sent_records:
+                            had_error = True
+                    except Exception as exc:  # noqa: BLE001
+                        had_error = True
+                        emit({
+                            "event": "turn",
+                            "pass": pas,
+                            "bus_name": bus_name,
+                            "lane": lane["name"],
+                            "alias": alias,
+                            "sent": [],
+                            "seconds": 0.0,
+                            "cost": None,
+                            "usage": None,
+                            "served_by": None,
+                            "error": str(exc),
+                        })
+                elif op == "close":
+                    _drain_bus_inbox(inbox.queue, coord_name, peer_mail, ctrl_q)
+                    result = {
+                        "lane": lane["name"],
+                        "model": lane.get("model"),
+                        "vendor": lane.get("vendor"),
+                        "harness": lane["harness"],
+                        "bus_name": bus_name,
+                        "answer": None,
+                        "error": None,
+                        "finish_reason": None,
+                    }
+                    try:
+                        prompt = build_bus_closing_prompt(
+                            bus_name, alias, brief, openings, peer_mail, focus
+                        )
+                        out, secs = call_model(prompt, allow_tools=False)
+                        result.update({
+                            "answer": (out.get("answer") or "").strip() or None,
+                            "finish_reason": out.get("finish_reason"),
+                            "served_by": out.get("served_by"),
+                            "usage": out.get("usage"),
+                            "seconds": secs,
+                        })
+                        cost = calc_cost(out)
+                        if cost is not None:
+                            result["cost"] = cost
+                        if not result["answer"]:
+                            result["error"] = "empty answer"
+                        if result.get("finish_reason") in ("length", "timeout"):
+                            result["truncated"] = True
+                    except Exception as exc:  # noqa: BLE001
+                        result["error"] = str(exc)
+                        result["seconds"] = 0.0
+                    if had_error and result["error"] is None and result["answer"] is None:
+                        result["error"] = "lane failed during bus deliberation"
+                    emit({"event": "closing", "bus_name": bus_name, "result": result})
+                    return 0
+        return 0
+    finally:
+        bus_remove_binding(binding_path, binding)
+        if inbox is not None:
+            inbox.close()
+
+
+def _wait_bus_online(relay_sock: Path, expected: list[str], workers: list[dict],
+                     timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    want = set(expected)
+    while time.monotonic() < deadline:
+        for w in workers:
+            rc = w["proc"].poll()
+            if rc is not None:
+                err = "".join(w["stderr"]).strip()
+                raise RuntimeError(
+                    f"bus worker for {w['lane']['name']} exited early (code {rc})"
+                    + (f": {err[:200]}" if err else "")
+                )
+        res = bus_rpc(relay_sock, {"op": "who"}, timeout=5.0)
+        if res.get("ok"):
+            online = {
+                a.get("name") for a in (res.get("agents") or [])
+                if a.get("online")
+            }
+            if want.issubset(online):
+                return
+        time.sleep(0.15)
+    raise RuntimeError(
+        "timed out waiting for AgentMailBus relay to register spawned workers "
+        f"({sorted(want)})"
+    )
+
+
+def _wait_bus_drained(relay_sock: Path, names: set[str], timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            res = bus_rpc(relay_sock, {"op": "who"}, timeout=2.0)
+        except (OSError, ValueError):
+            break
+        if res.get("ok"):
+            queued = sum(
+                int(a.get("queued") or 0)
+                for a in (res.get("agents") or [])
+                if a.get("name") in names
+            )
+            if queued == 0:
+                break
+        time.sleep(0.1)
+    time.sleep(0.15)
+
+
+def run_mailbus(lanes: list[dict], brief: str, prior: dict | None,
+                aliases: dict[str, str], turns: int, focus: str,
+                keys: dict[str, str], sems: dict[str, threading.Semaphore],
+                pacers: dict[str, Pacer], prices: dict, retries: int,
+                deadline: float | None, bus_socket: Path, bus_registry: Path,
+                spent: list[float], lock: threading.Lock,
+                on_turn, on_closing) -> tuple[list[dict], list[dict], dict]:
+    """Spawn N live `--bus-worker` sub-agents registered on local AgentMailBus."""
+    try:
+        who = bus_rpc(bus_socket, {"op": "who"}, timeout=5.0)
+    except (OSError, ValueError) as exc:
+        die(f"cannot reach AgentMailBus relay at {bus_socket} ({exc}).\n"
+            "  Start `agentmailbus broker` and `agentmailbus relay`, or pass --bus-socket PATH.")
+    if not who.get("ok"):
+        die(f"AgentMailBus relay at {bus_socket} returned error: {who.get('error')}")
+
+    bus_prefix = "rt-" + os.urandom(3).hex()
+    used_names: set[str] = set()
+    coord_name = bus_name_for(bus_prefix, "coord", used_names)
+    worker_bus_names = [bus_name_for(bus_prefix, l["name"], used_names) for l in lanes]
+    openings = render_openings(prior, aliases)
+
+    gate = _VendorGateServer(sems, pacers)
+    coord_inbox = BusInboxServer()
+    coord_binding = {
+        "name": coord_name,
+        "harness": "dsh",
+        "pid": os.getpid(),
+        "wake": "",
+        "socket": str(coord_inbox.sock_path),
+        "server": os.getpid(),
+    }
+    coord_binding_path = bus_save_binding(bus_registry, coord_binding)
+
+    events_q: queue.Queue[dict] = queue.Queue()
+    workers: list[dict] = []
+    bus_messages: list[dict] = []
+    closings: list = [None] * len(lanes)
+    script_path = str(Path(__file__).resolve())
+
+    def spawn_readers(w: dict) -> None:
+        proc = w["proc"]
+
+        def read_out():
+            try:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                        events_q.put(ev)
+                    except ValueError:
+                        pass
+            except (OSError, ValueError):
+                pass
+
+        def read_err():
+            try:
+                for line in proc.stderr:
+                    if len(w["stderr"]) < 20:
+                        w["stderr"].append(line)
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=read_out, daemon=True).start()
+        threading.Thread(target=read_err, daemon=True).start()
+
+    try:
+        for i, l in enumerate(lanes):
+            bname = worker_bus_names[i]
+            peers = [
+                {"bus_name": worker_bus_names[j], "alias": aliases[lanes[j]["name"]],
+                 "lane": lanes[j]["name"]}
+                for j in range(len(lanes)) if j != i
+            ]
+            w_env = child_env(l) if l["harness"] != "http" else os.environ.copy()
+            # Keep parent's PATH/python; strip only API keys for subscription lanes.
+            proc = subprocess.Popen(
+                [sys.executable, script_path, "--bus-worker"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=w_env, start_new_session=True,
+            )
+            payload = {
+                "lane": l,
+                "key": keys.get(l["key_entry"]) if (l["harness"] == "http" and l.get("key_entry")) else None,
+                "bus_name": bname,
+                "coord_name": coord_name,
+                "alias": aliases[l["name"]],
+                "peers": peers,
+                "brief": brief,
+                "openings": openings,
+                "focus": focus,
+                "relay_socket": str(bus_socket),
+                "registry_dir": str(bus_registry),
+                "gate_socket": str(gate.sock_path),
+                "retries": retries,
+                "deadline": deadline,
+                "prices": list(lane_prices(l, prices)),
+            }
+            proc.stdin.write(json.dumps(payload))
+            proc.stdin.close()
+            w = {"idx": i, "lane": l, "bus_name": bname, "proc": proc, "stderr": []}
+            workers.append(w)
+            spawn_readers(w)
+
+        # Wait for every worker to bind on disk, then wait for relay/broker registration.
+        bound: set[str] = set()
+        bind_deadline = time.monotonic() + 15.0
+        while len(bound) < len(workers) and time.monotonic() < bind_deadline:
+            for w in workers:
+                if w["bus_name"] not in bound and w["proc"].poll() is not None:
+                    err = "".join(w["stderr"]).strip()
+                    raise RuntimeError(
+                        f"bus worker for {w['lane']['name']} failed to start"
+                        + (f": {err[:200]}" if err else "")
+                    )
+            try:
+                ev = events_q.get(timeout=0.1)
+                if ev.get("event") == "bound":
+                    bound.add(ev["bus_name"])
+            except queue.Empty:
+                pass
+        if len(bound) < len(workers):
+            raise RuntimeError("timed out waiting for bus workers to bind inbox sockets")
+
+        _wait_bus_online(bus_socket, [coord_name, *worker_bus_names], workers)
+
+        def collect_events(kind: str, expected_names: set[str], pas_filter: int | None,
+                           wait_limit: float) -> dict[str, dict]:
+            got: dict[str, dict] = {}
+            end_at = time.monotonic() + wait_limit
+            while len(got) < len(expected_names) and time.monotonic() < end_at:
+                for w in workers:
+                    bn = w["bus_name"]
+                    if bn in expected_names and bn not in got and w["proc"].poll() is not None:
+                        got[bn] = {
+                            "event": kind,
+                            "bus_name": bn,
+                            "lane": w["lane"]["name"],
+                            "alias": aliases[w["lane"]["name"]],
+                            "error": "".join(w["stderr"]).strip()[:200] or f"worker exited ({w['proc'].returncode})",
+                        }
+                try:
+                    ev = events_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if ev.get("event") == kind and (pas_filter is None or ev.get("pass") == pas_filter):
+                    got[ev["bus_name"]] = ev
+                    if kind == "turn":
+                        if ev.get("cost"):
+                            with lock:
+                                spent[0] += ev["cost"]
+                        for s in ev.get("sent") or []:
+                            rec = {
+                                "pass": ev["pass"],
+                                "from_bus": ev["bus_name"],
+                                "lane": ev["lane"],
+                                "alias": ev["alias"],
+                                "to": s["to"],
+                                "kind": s["kind"],
+                                "text": s["text"],
+                                "seconds": ev.get("seconds", 0.0),
+                                "cost": ev.get("cost"),
+                            }
+                            bus_messages.append(rec)
+                            on_turn(rec, bus_messages)
+                        if ev.get("error"):
+                            rec = {
+                                "pass": ev["pass"],
+                                "from_bus": ev["bus_name"],
+                                "lane": ev["lane"],
+                                "alias": ev["alias"],
+                                "to": [],
+                                "kind": "error",
+                                "text": None,
+                                "error": ev["error"],
+                                "seconds": ev.get("seconds", 0.0),
+                                "cost": ev.get("cost"),
+                            }
+                            bus_messages.append(rec)
+                            on_turn(rec, bus_messages)
+                    elif kind == "closing":
+                        idx = worker_bus_names.index(ev["bus_name"])
+                        res = ev["result"]
+                        if res.get("cost"):
+                            with lock:
+                                spent[0] += res["cost"]
+                        closings[idx] = res
+                        on_closing(closings)
+            return got
+
+        max_lane_timeout = max((float(l.get("timeout", 300)) for l in lanes), default=300.0)
+        per_phase_wait = max_lane_timeout + 30.0
+        if deadline:
+            per_phase_wait = min(per_phase_wait, max(5.0, deadline - time.time() + 15.0))
+
+        for pas in range(1, turns + 1):
+            alive_names = {w["bus_name"] for w in workers if w["proc"].poll() is None}
+            ctrl_text = BUS_CTRL_PREFIX + json.dumps({"op": "pass", "pass": pas, "passes": turns})
+            for w in workers:
+                if w["bus_name"] in alive_names:
+                    _bus_send_with_retry(bus_socket, coord_name, w["bus_name"], ctrl_text)
+            collect_events("turn", alive_names, pas, per_phase_wait)
+            _wait_bus_drained(bus_socket, set(worker_bus_names))
+
+        alive_names = {w["bus_name"] for w in workers if w["proc"].poll() is None}
+        close_text = BUS_CTRL_PREFIX + json.dumps({"op": "close"})
+        for w in workers:
+            if w["bus_name"] in alive_names:
+                _bus_send_with_retry(bus_socket, coord_name, w["bus_name"], close_text)
+        got_close = collect_events("closing", alive_names, None, per_phase_wait)
+
+        for i, w in enumerate(workers):
+            if closings[i] is None:
+                err = (got_close.get(w["bus_name"], {}).get("error")
+                       or "worker timed out or exited before closing")
+                closings[i] = {
+                    "lane": w["lane"]["name"],
+                    "model": w["lane"].get("model"),
+                    "vendor": w["lane"].get("vendor"),
+                    "harness": w["lane"]["harness"],
+                    "bus_name": w["bus_name"],
+                    "answer": None,
+                    "error": err,
+                    "finish_reason": None,
+                    "seconds": 0.0,
+                }
+            w["proc"].wait(timeout=10)
+
+        meta = {
+            "coord": coord_name,
+            "agents": {lanes[i]["name"]: worker_bus_names[i] for i in range(len(lanes))},
+            "relay_socket": str(bus_socket),
+            "turns": turns,
+        }
+        return bus_messages, closings, meta
+    finally:
+        for w in workers:
+            proc = w["proc"]
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            try:
+                proc.wait(timeout=10)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    f.close()
+                except (OSError, ValueError):
+                    pass
+            # Clean up any binding a crashed worker couldn't remove itself.
+            stale = bus_registry / f"{w['bus_name']}.json"
+            if stale.exists():
+                try:
+                    cur = json.loads(stale.read_text(encoding="utf-8"))
+                    if isinstance(cur, dict) and cur.get("server") == proc.pid:
+                        stale.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
+        bus_remove_binding(coord_binding_path, coord_binding)
+        coord_inbox.close()
+        gate.close()
+
+
 def main() -> int:
     # Store commands (`db ...`, `secrets ...`) get their own parser. This must
     # run before argparse sees argv: the brief is free-text positional, so the
@@ -3845,6 +5021,20 @@ def main() -> int:
                          "start cold from the brief")
     ap.add_argument("--discuss-rounds", type=int, default=2,
                     help="passes over the roster before closings (default 2)")
+    ap.add_argument("--mailbus", "--bus", dest="mailbus", action="store_true",
+                    help="spawn N live sub-agents registered on the local AgentMailBus "
+                         "instance so they can converse directly on the bus before closing")
+    ap.add_argument("--mailbus-seed", "--seed", dest="mailbus_seed", metavar="TRANSCRIPT",
+                    help="optional prior transcript(s) to seed --mailbus opening positions")
+    ap.add_argument("--bus-turns", type=int, default=2,
+                    help="max AgentMailBus deliberation passes per agent before closings (default 2)")
+    ap.add_argument("--bus-socket", type=Path, default=None,
+                    help="local AgentMailBus relay socket (default: $AGENTMAILBUS_SOCKET or "
+                         "~/.local/share/agentmailbus/relay.sock)")
+    ap.add_argument("--bus-registry", type=Path, default=None,
+                    help="AgentMailBus session registry directory (default: $AGENTMAILBUS_REGISTRY "
+                         "or ~/.local/share/agentmailbus/sessions)")
+    ap.add_argument("--bus-worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--synthesize", metavar="TRANSCRIPT",
                     help="run only the --diff readers over a finished run's "
                          "transcripts (paths, latest, latest:N); no lane is re-asked")
@@ -3853,12 +5043,14 @@ def main() -> int:
     ap.add_argument("--dry-run", "--estimate", dest="dry_run", action="store_true",
                     help="priced pre-flight: resolve config + lanes, fetch prices, "
                          "print the per-lane and panel worst-case cost, exit 0. "
-                         "Combines with --each, --panel, --diff, --revise, --discuss. "
+                         "Combines with --each, --panel, --diff, --revise, --discuss, --mailbus. "
                          "Refuses --list and --synthesize. --json emits a machine shape "
                          "(#81). May dial out to load prices; --list stays the offline "
                          "route view.")
     ap.add_argument("-h", "--help", action="store_true")
     a = ap.parse_args()
+    if a.bus_worker:
+        return run_bus_worker()
     if a.help:
         print(__doc__.strip())
         return 0
@@ -3870,9 +5062,9 @@ def main() -> int:
     if a.run_id is not None and not RUN_ID_RE.fullmatch(a.run_id):
         die("--run-id must be 1-64 characters of A-Z a-z 0-9 . _ - (not starting with .)")
     run_id = a.run_id or new_run_id()
-    if a.synthesize and (a.each or a.panel or a.revise or a.discuss or a.diff):
+    if a.synthesize and (a.each or a.panel or a.revise or a.discuss or a.mailbus or a.diff):
         die("--synthesize reads a finished run; it does not start one.\n"
-            "  Drop --each/--panel/--revise/--discuss/--diff.")
+            "  Drop --each/--panel/--revise/--discuss/--mailbus/--diff.")
     if a.dry_run and a.synthesize:
         die("--dry-run prices a fresh dispatch; --synthesize reads a finished one.\n"
             "  Drop --synthesize.")
@@ -3880,6 +5072,18 @@ def main() -> int:
         die("--dry-run and --list are two different pre-flights; pick one.\n"
             "  --list         roster + route, no network, no cost\n"
             "  --dry-run [...] --json   priced worst-case panel cost (may dial out for prices)")
+    if a.mailbus:
+        if a.discuss:
+            die("--mailbus and --discuss are two different discussion modes; pick one")
+        if a.revise:
+            die("--mailbus and --revise are two different second rounds; pick one")
+        if a.each or a.panel:
+            die("--mailbus spawns its own live sub-agents on AgentMailBus;\n"
+                "  drop --each/--panel.")
+        if a.bus_turns < 1:
+            die("--bus-turns needs a positive integer")
+    elif a.mailbus_seed:
+        die("--mailbus-seed requires --mailbus")
     if a.discuss:
         if a.revise:
             die("--discuss and --revise are two different second rounds; pick one")
@@ -3925,6 +5129,10 @@ def main() -> int:
         prior_paths, prior = load_transcripts(a.discuss)
     if a.discuss and len(lanes) < 2 and not a.list:
         die("--discuss needs at least two lanes; one lane is a monologue")
+    if a.mailbus and a.mailbus_seed and not a.list:
+        prior_paths, prior = load_transcripts(a.mailbus_seed, flag="--mailbus-seed")
+    if a.mailbus and len(lanes) < 2 and not a.list:
+        die("--mailbus needs at least two lanes; one lane is a monologue")
 
     # ONE RUN PER LANE.
     #
@@ -3941,9 +5149,9 @@ def main() -> int:
     # So multi-lane runs must say which they want. --each is the right answer and
     # is what the refusal points at; --panel is the escape hatch for anyone who
     # genuinely wants the old shared-deadline behaviour.
-    # --discuss is exempt: it is sequential by construction (see run_discussion),
-    # so no lane ever waits on another's deadline.
-    if len(lanes) > 1 and not a.list and not (a.each or a.panel or a.discuss):
+    # --discuss and --mailbus are exempt: they coordinate a multi-lane
+    # conversation explicitly across the selected panel.
+    if len(lanes) > 1 and not a.list and not (a.each or a.panel or a.discuss or a.mailbus):
         die("refusing to run {n} lanes in one invocation.\n"
             "  A shared deadline makes independent lanes fail together: the run is\n"
             "  only as fast as its slowest lane, and one death costs every answer.\n"
@@ -4019,6 +5227,16 @@ def main() -> int:
             "A", brief_on_record, prior, aliases,
             [{"turn": i + 1, "alias": "A", "answer": "x" * (DISCUSS_WORDS * 7)}
              for i in range(a.discuss_rounds * len(lanes))], focus)
+    if a.mailbus:
+        aliases = discussion_aliases(lanes, prior)
+        if prior:
+            round_no = int(prior.get("round") or 1) + 1
+            brief_on_record = prior["brief"]
+            focus = prompt.strip()
+        est_prompt = build_bus_closing_prompt(
+            "rt-est-a", "A", brief_on_record, render_openings(prior, aliases),
+            [{"from": "rt-est-b", "text": "x" * (DISCUSS_WORDS * 7)}
+             for _ in range(a.bus_turns * len(lanes))], focus)
 
     budget = a.max_spend if a.max_spend is not None else cfg.get("budget_usd")
     deadline = time.time() + cfg["deadline_seconds"] if cfg.get("deadline_seconds") else None
@@ -4061,6 +5279,9 @@ def main() -> int:
     if a.discuss:
         # Each lane speaks once per pass and once to close.
         estimate *= a.discuss_rounds + 1
+    if a.mailbus:
+        # Each live sub-agent runs up to bus_turns deliberation turns + 1 closing.
+        estimate *= a.bus_turns + 1
     # Dry-run reports the same estimate the gate just computed (the human and
     # JSON numbers MUST match the gate for the UI to rely on it, #81). Skipping
     # the gate's `die` below is on purpose: a dry-run exists to *show* a number
@@ -4192,9 +5413,12 @@ def main() -> int:
         suffix = f"-{lanes[0]['name']}" if len(lanes) == 1 else ""
         if a.discuss:
             suffix = "-discuss"
+        elif a.mailbus:
+            suffix = "-mailbus"
         path = TRANSCRIPT_DIR / f"{stamp}{suffix}-{os.getpid()}.json"
 
     thread: list[dict] = []
+    bus_meta: dict | None = None
 
     def save(results_so_far, synthesis=None, collisions=None, partial=True, spend=None):
         """Write the transcript. Called after every lane, and again at the end.
@@ -4212,7 +5436,7 @@ def main() -> int:
                    "synthesis": synthesis, "collisions": collisions}
         if spend is not None:
             payload["spend"] = spend
-        if prompts or a.discuss:
+        if prompts or a.discuss or a.mailbus:
             payload.update({"round": round_no,
                             "parent": [str(p) for p in prior_paths],
                             "aliases": aliases})
@@ -4221,6 +5445,9 @@ def main() -> int:
             # this file a round another mode can build on.
             payload.update({"mode": "discuss", "discuss_rounds": a.discuss_rounds,
                             "discussion": thread})
+        if a.mailbus:
+            payload.update({"mode": "mailbus", "bus_turns": a.bus_turns,
+                            "bus_messages": thread, "mailbus": bus_meta})
         if partial:
             payload["partial"] = True
             payload["note"] = ("run did not finish — these are the lanes that had "
@@ -4229,7 +5456,36 @@ def main() -> int:
         save_transcript(payload, path)
 
     ordered = [None] * len(lanes)
-    if a.discuss:
+    if a.mailbus:
+        retries = int(cfg.get("retries", 1))
+        bus_sock = default_bus_socket(a.bus_socket)
+        bus_reg = default_bus_registry(a.bus_registry)
+
+        def on_bus_turn(rec: dict, so_far: list[dict]) -> None:
+            thread[:] = so_far
+            save(ordered)
+            if a.json:
+                return
+            dest = ", ".join(rec["to"]) if rec.get("to") else "-"
+            print(f"\n--- bus pass {rec['pass']}/{a.bus_turns} · {rec['from_bus']} -> {dest}"
+                  f" ({rec['lane']}, PANELIST {rec['alias']}) · {rec['seconds']}s")
+            print(rec["text"] if rec.get("text") else f"  !! {rec.get('error')}", flush=True)
+
+        def on_bus_closing(closings: list) -> None:
+            for i, c in enumerate(closings):
+                ordered[i] = c
+            save(ordered)
+
+        if not a.json:
+            print(f"MAILBUS — {len(lanes)} live sub-agents on {bus_sock}, {a.bus_turns} pass(es)",
+                  flush=True)
+        _, _, bus_meta = run_mailbus(
+            lanes, brief_on_record, prior, aliases, a.bus_turns, focus,
+            keys, sems, pacers, prices, retries, deadline, bus_sock, bus_reg,
+            spent, lock, on_bus_turn, on_bus_closing,
+        )
+        results = ordered
+    elif a.discuss:
         retries = int(cfg.get("retries", 1))
 
         def ask_one(l: dict, packet: str) -> dict:
@@ -4293,7 +5549,7 @@ def main() -> int:
     # Calibration pairs one prompt length with each lane's measured
     # prompt_tokens; in a revision round every lane got a different packet, so
     # feeding any single length would poison the ratio for the next estimate.
-    if not prompts and not a.discuss:
+    if not prompts and not a.discuss and not a.mailbus:
         record_calibration(results, prompt, lanes)
 
     # Convergence between lanes that turn out to be the same model is an echo,
@@ -4323,6 +5579,11 @@ def main() -> int:
             out = {"discussion": thread, "results": results, "spend": spend}
             if a.diff:
                 out["synthesis"] = synth
+        elif a.mailbus:
+            out = {"mailbus": bus_meta, "bus_messages": thread,
+                   "results": results, "spend": spend}
+            if a.diff:
+                out["synthesis"] = synth
         else:
             # The no-flag form stays a bare list: wrapping it would break every
             # caller indexing into it. Each result carries its own `cost`.
@@ -4333,7 +5594,7 @@ def main() -> int:
         if spent[0] or estimate:
             print(f"spend: ${spent[0]:.4f} actual  (est. worst case ${estimate:.4f})")
     else:
-        if a.discuss:
+        if a.discuss or a.mailbus:
             print(f"\n{'=' * 74}\nCLOSINGS — each lane's position after the discussion")
         for r in results:
             # served_by was captured on every http response and never shown.
@@ -4347,13 +5608,18 @@ def main() -> int:
                 print("\n  !! TRUNCATED — salvaged at the lane timeout; the turn never finished"
                       if r.get("finish_reason") == "timeout" else
                       "\n  !! TRUNCATED — hit max_tokens; raise it for this lane")
-        if prompts or a.discuss:
+        if prompts or a.discuss or a.mailbus:
             moves = [(r["lane"], parse_verdict(r["answer"]) or "?")
                      for r in results if r["answer"]]
             held = sum(1 for _, v in moves if v == "HOLD")
             unparsed = sum(1 for _, v in moves if v == "?")
             print(f"\n{'=' * 74}")
-            if a.discuss:
+            if a.mailbus:
+                sent_ok = sum(1 for m in thread if m.get("text"))
+                print(f"ROUND {round_no} — closings after live AgentMailBus deliberation"
+                      f" ({sent_ok} bus message(s), {a.bus_turns} pass(es))."
+                      f" Agreement here is persuasion, not independent convergence.")
+            elif a.discuss:
                 spoke = sum(1 for t in thread if t.get("answer"))
                 print(f"ROUND {round_no} — closings after a shared discussion"
                       f" ({spoke}/{len(thread)} turns spoken, {a.discuss_rounds} pass(es))."

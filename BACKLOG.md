@@ -107,6 +107,12 @@ The UI lives in its own private repo,
       one lane in flight at a time — the lightweight stand-in for a Buzz-style
       conversation, no resident runtimes or bus
       ([#93](https://github.com/CryptoJones/FlatlineRoundtable/issues/93)) — shipped in PR #94
+- [x] Live AgentMailBus mode: `--mailbus` (`--bus`) spawns N live `--bus-worker`
+      sub-agents registered on a local `AgentMailBus` relay (`dsh` inbox sockets)
+      so N agents converse directly on the bus across `--bus-turns` before
+      writing closings, with `SCRUB_ENV`, `killpg` teardown, and shared vendor
+      concurrency/pacing gates
+      ([#140](https://github.com/CryptoJones/FlatlineRoundtable/issues/140))
 - [x] `acp` lanes: per-lane `config_options` applied via `session/set_config_option`
       (thought level, mode, model) — the agent's CLI flags never reach these; a
       rejected or unhonoured value fails the lane loudly

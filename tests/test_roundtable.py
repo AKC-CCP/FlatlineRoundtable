@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -44,6 +45,10 @@ spec.loader.exec_module(rt)
 # without it, then once more with it so the import path is still covered.
 HAVE_YAML = importlib.util.find_spec("yaml") is not None
 needs_yaml = unittest.skipUnless(HAVE_YAML, "PyYAML is only needed by import-yaml")
+HAVE_AGENTMAILBUS = importlib.util.find_spec("agentmailbus") is not None
+needs_agentmailbus = unittest.skipUnless(
+    HAVE_AGENTMAILBUS, "agentmailbus package needed for live broker+relay test"
+)
 
 # Runs read their lanes and secrets from a store, and the store's DB key comes
 # from this throwaway file -- never from a real `pass`. Set in os.environ so the
@@ -106,6 +111,33 @@ class StubHandler(BaseHTTPRequestHandler):
                 "choices": [{"message": {"content": f"{model} spoke {self.server.hits[model]}"},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            })
+            return
+
+        if model.startswith("bus_tool_"):
+            self.server.hits[model] = self.server.hits.get(model, 0) + 1
+            hit = self.server.hits[model]
+            if "tools" in body:
+                if model == "bus_tool_a" and hit == 1:
+                    tc = {"id": "call_1", "type": "function", "function": {
+                        "name": "send_message",
+                        "arguments": json.dumps({"to": "B", "text": f"direct ping from {model} #{hit}"}),
+                    }}
+                else:
+                    tc = {"id": f"call_{hit}", "type": "function", "function": {
+                        "name": "broadcast",
+                        "arguments": json.dumps({"text": f"broadcast from {model} #{hit}"}),
+                    }}
+                self._send(200, {
+                    "choices": [{"message": {"content": "", "tool_calls": [tc]},
+                                 "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 110, "completion_tokens": 25},
+                })
+                return
+            self._send(200, {
+                "choices": [{"message": {"content": f"HOLD\nclosing from {model}"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 15},
             })
             return
 
@@ -2760,6 +2792,21 @@ class TestDryRun(unittest.TestCase):
             self.assertEqual(out["mode"], "each")
             self.assertIn("estimated_worst_case", out)
 
+    def test_dry_run_mailbus_folds_multiplier_into_per_lane_costs(self):
+        with StubServer() as s:
+            lanes = [{"name": n, "harness": "http", "model": "m",
+                      "base_url": s.url, "price_per_mtok": 1.0,
+                      "max_tokens": 100}
+                     for n in ("A", "B")]
+            r = self._invoke(lanes, "--dry-run", "--mailbus", "--bus-turns", "2", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+        self.assertEqual(out["mode"], "mailbus")
+        self.assertEqual(out["discuss_passes"], 3)
+        self.assertAlmostEqual(out["estimated_worst_case"],
+                               sum(e["cost"] for e in out["lanes"]),
+                               delta=2e-6)
+
     def test_dry_run_json_would_exceed_budget_reflects_the_gate(self):
         """The verdict the dry-run reports is the same one the gate would die on.
 
@@ -3840,6 +3887,436 @@ class TestDiscussion(unittest.TestCase):
             self.assertIn("A fact first introduced in this discussion", packet)
             self.assertIn("is a claim, not evidence, until its source is cited", packet)
             self.assertIn("say that you have not verified it", packet)
+
+
+# --------------------------------------------------------------------------- #
+# mailbus mode (live sub-agents on local AgentMailBus)
+# --------------------------------------------------------------------------- #
+class _MockMailbusRelay:
+    """In-process AgentMailBus relay stub implementing `who` and `send` -> `dsh`."""
+
+    def __init__(self, base: Path):
+        self.base = base
+        self.registry = base / "sessions"
+        self.registry.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.sock_path = base / "relay.sock"
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o600)
+        self.srv.listen(64)
+        self.srv.settimeout(0.2)
+        self._stop = threading.Event()
+        self.seen_agents: set[str] = set()
+        self.delivered: list[dict] = []
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *a):
+        self._stop.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def _live(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for p in sorted(self.registry.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                name = data.get("name")
+                sock = data.get("socket") or ""
+                pid = int(data.get("pid") or 0)
+                if name and data.get("harness") == "dsh" and sock and os.path.exists(sock):
+                    if pid:
+                        os.kill(pid, 0)
+                    out[name] = data
+                    self.seen_agents.add(name)
+            except (OSError, ValueError, TypeError):
+                continue
+        return out
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if not buf:
+                    continue
+                req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                op = req.get("op")
+                live = self._live()
+                if op == "who":
+                    agents = [
+                        {"name": n, "host": "local", "harness": b["harness"],
+                         "online": True, "queued": 0, "failed": 0}
+                        for n, b in sorted(live.items())
+                    ]
+                    resp = {"ok": True, "op": "who", "agents": agents}
+                elif op == "send":
+                    sender = req.get("from", "")
+                    to = req.get("to", "")
+                    if sender not in live:
+                        resp = {"ok": False, "error": "sender-offline"}
+                    elif to == "*":
+                        recips = []
+                        for n, b in sorted(live.items()):
+                            if n != sender:
+                                self._deliver(b, req)
+                                recips.append(n)
+                        resp = {"ok": True, "op": "send", "id": req["id"],
+                                "waiting": False, "recipients": recips}
+                    elif to in live:
+                        ok = self._deliver(live[to], req)
+                        resp = {"ok": ok, "op": "send", "id": req["id"], "waiting": not ok}
+                    else:
+                        resp = {"ok": False, "error": "unknown-agent"}
+                else:
+                    resp = {"ok": False, "error": "unknown-op"}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+    def _deliver(self, binding: dict, req: dict) -> bool:
+        frame = {
+            "type": "user",
+            "id": req["id"],
+            "from": req["from"],
+            "from_host": "local",
+            "text": req["text"],
+        }
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(5.0)
+                s.connect(binding["socket"])
+                s.sendall((json.dumps(frame) + "\n").encode("utf-8"))
+            self.delivered.append(frame)
+            return True
+        except OSError:
+            return False
+
+
+class TestMailbus(unittest.TestCase):
+    """#140: --mailbus spawns N live sub-agents registered on local AgentMailBus."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="rt-mailbus-test-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.home = self.d / "home"
+        self.home.mkdir()
+        self.tdir = self.home / ".local" / "share" / "flatline-roundtable" / "transcripts"
+        self.env = {**os.environ, "XDG_CACHE_HOME": str(self.d / "cache"),
+                    "HOME": str(self.home)}
+
+    def _run(self, cfg: Path, *args, brief="", env=None):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "roundtable"), "--config", str(cfg), *args],
+            capture_output=True, text=True, timeout=120,
+            env=env or self.env, input=brief,
+        )
+
+    def test_helpers_name_and_directive_parsing(self):
+        used: set[str] = set()
+        n1 = rt.bus_name_for("rt-abc", "Skeptic / 1", used)
+        n2 = rt.bus_name_for("rt-abc", "Skeptic / 1", used)
+        self.assertRegex(n1, r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+        self.assertNotEqual(n1, n2)
+        peers = [
+            {"bus_name": "rt-abc-b", "alias": "B", "lane": "Contrarian"},
+            {"bus_name": "rt-abc-c", "alias": "C", "lane": "Chair"},
+        ]
+        # Tool calls resolve by alias and lane name.
+        actions = rt.parse_bus_actions("", [
+            {"function": {"name": "send_message", "arguments": json.dumps({"to": "B", "text": "hi B"})}},
+            {"function": {"name": "broadcast", "arguments": json.dumps({"text": "hi all"})}},
+        ], peers)
+        self.assertEqual(actions, [
+            (["rt-abc-b"], "hi B", "send"),
+            (["rt-abc-b", "rt-abc-c"], "hi all", "broadcast"),
+        ])
+        # Directive parsing for cli/acp or non-tool models (including multi-recipient SEND).
+        actions2 = rt.parse_bus_actions(
+            "SEND Contrarian: check edge case\n"
+            "SEND rt-abc-b, Chair: double check\n"
+            "BROADCAST: agreed on root cause", [], peers
+        )
+        self.assertEqual(actions2, [
+            (["rt-abc-b"], "check edge case", "send"),
+            (["rt-abc-b", "rt-abc-c"], "double check", "send"),
+            (["rt-abc-b", "rt-abc-c"], "agreed on root cause", "broadcast"),
+        ])
+        # Plain text falls back to broadcast.
+        self.assertEqual(
+            rt.parse_bus_actions("plain opening", [], peers),
+            [(["rt-abc-b", "rt-abc-c"], "plain opening", "broadcast")],
+        )
+
+    def test_refuses_conflicts_and_missing_relay(self):
+        cfg = make_db(self.d, {"lanes": [
+            {"name": "A", "harness": "http", "model": "speaker_a", "base_url": "http://127.0.0.1:9/v1"},
+            {"name": "B", "harness": "http", "model": "speaker_b", "base_url": "http://127.0.0.1:9/v1"},
+        ]})
+        prior = self.d / "prior.json"
+        prior.write_text(json.dumps({"brief": "q", "results": [{"lane": "A", "answer": "a"}]}))
+        for bad in (
+            ["--mailbus", "--each", "q"],
+            ["--mailbus", "--panel", "q"],
+            ["--mailbus", "--discuss", "new", "q"],
+            ["--mailbus", "--revise", str(prior)],
+            ["--mailbus", "--synthesize", str(prior)],
+            ["--mailbus", "--bus-turns", "0", "q"],
+            ["--mailbus", "--lanes", "A", "q"],
+            ["--mailbus-seed", str(prior), "q"],
+        ):
+            r = self._run(cfg, *bad)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertNotIn("Traceback", r.stderr)
+        missing_sock = self.d / "nonexistent.sock"
+        r = self._run(cfg, "--mailbus", "--bus-socket", str(missing_sock),
+                      "--bus-registry", str(self.d / "sessions"), "q")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot reach AgentMailBus relay", r.stderr)
+
+    def test_live_workers_register_converse_on_bus_and_cleanup(self):
+        with StubServer() as s, _MockMailbusRelay(self.d / "bus") as relay:
+            cfg = make_db(self.d, {"lanes": [
+                {"name": "Alpha", "harness": "http", "model": "speaker_a", "base_url": s.url},
+                {"name": "Beta", "harness": "http", "model": "speaker_b", "base_url": s.url},
+            ]})
+            r = self._run(
+                cfg, "--mailbus", "--bus-turns", "2",
+                "--bus-socket", str(relay.sock_path),
+                "--bus-registry", str(relay.registry),
+                "--json", "Should we replace polling with events?",
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(len(out["results"]), 2)
+            self.assertEqual([x["lane"] for x in out["results"]], ["Alpha", "Beta"])
+            # 3 agents registered on the bus during the run (coord + 2 workers) and unbound after.
+            self.assertEqual(len(relay.seen_agents), 3)
+            self.assertEqual(list(relay.registry.glob("*.json")), [])
+
+            # Pass 2 HTTP requests must contain Pass 1 peer messages delivered via AgentMailBus.
+            reqs = [q["messages"][-1]["content"] for q in s.srv.requests]
+            self.assertTrue(any("speaker_a spoke 1" in req and "BUS MESSAGES RECEIVED SO FAR" in req for req in reqs))
+            self.assertTrue(any("speaker_b spoke 1" in req and "BUS MESSAGES RECEIVED SO FAR" in req for req in reqs))
+
+            # Transcript recorded properly.
+            (t,) = list(self.tdir.glob("*-mailbus-*.json"))
+            data = json.loads(t.read_text())
+            self.assertEqual(data["mode"], "mailbus")
+            self.assertEqual(data["bus_turns"], 2)
+            self.assertEqual(len(data["bus_messages"]), 4)
+            self.assertNotIn("partial", data)
+
+    def test_tool_calls_send_and_broadcast_on_bus(self):
+        with StubServer() as s, _MockMailbusRelay(self.d / "bus-tools") as relay:
+            cfg = make_db(self.d, {"lanes": [
+                {"name": "A", "harness": "http", "model": "bus_tool_a", "base_url": s.url},
+                {"name": "B", "harness": "http", "model": "bus_tool_b", "base_url": s.url},
+            ]})
+            r = self._run(
+                cfg, "--mailbus", "--bus-turns", "1",
+                "--bus-socket", str(relay.sock_path),
+                "--bus-registry", str(relay.registry),
+                "--json", "Check bus tools",
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            kinds = {m["lane"]: m["kind"] for m in out["bus_messages"]}
+            self.assertEqual(kinds, {"A": "send", "B": "broadcast"})
+            self.assertTrue(any("HOLD\nclosing from bus_tool_a" == x["answer"] for x in out["results"]))
+
+    def test_cli_env_scrub_and_http_secret_isolation(self):
+        fake_cli = self.d / "fake_cli.py"
+        fake_cli.write_text(textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import os, sys
+            _ = sys.stdin.read()
+            leaked = [k for k in os.environ if k.endswith("_API_KEY") or k == "CLAUDE_CODE_USE_BEDROCK"]
+            if leaked:
+                print(f"LEAKED={leaked}", file=sys.stderr)
+                sys.exit(2)
+            print("HOLD\\ncli bus ok")
+        """))
+        fake_cli.chmod(0o755)
+        secret_val = "sk-test-mailbus-secret-value-12345"
+        with StubServer() as s, _MockMailbusRelay(self.d / "bus-sec") as relay:
+            cfg = make_db(self.d, {"lanes": [
+                {"name": "CliLane", "harness": "cli", "command": str(fake_cli),
+                 "args": ["-"], "stdin": True, "vendor": "anthropic"},
+                {"name": "HttpLane", "harness": "http", "model": "speaker_h",
+                 "base_url": s.url, "key_entry": "openrouter/agent/h"},
+            ]}, secrets={"openrouter/agent/h": secret_val})
+            env = {**self.env, "ANTHROPIC_API_KEY": "bad-ambient-key",
+                   "CLAUDE_CODE_USE_BEDROCK": "1"}
+            r = self._run(
+                cfg, "--mailbus", "--bus-turns", "1",
+                "--bus-socket", str(relay.sock_path),
+                "--bus-registry", str(relay.registry),
+                "--json", "Verify security boundaries", env=env,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(s.srv.last_auth, f"Bearer {secret_val}")
+            self.assertNotIn(secret_val, r.stdout)
+            (t,) = list(self.tdir.glob("*-mailbus-*.json"))
+            self.assertNotIn(secret_val, t.read_text())
+
+    def test_partial_failure_exits_nonzero_and_cleans_bindings(self):
+        with StubServer() as s, _MockMailbusRelay(self.d / "bus-fail") as relay:
+            cfg = make_db(self.d, {"lanes": [
+                {"name": "Good", "harness": "http", "model": "speaker_ok", "base_url": s.url},
+                {"name": "Bad", "harness": "http", "model": "boom", "base_url": s.url},
+            ]}, secrets=None)
+            r = self._run(
+                cfg, "--mailbus", "--bus-turns", "1",
+                "--bus-socket", str(relay.sock_path),
+                "--bus-registry", str(relay.registry),
+                "Handle partial failure",
+            )
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("1/2 lanes answered", r.stdout)
+            self.assertIn("FAILED  Bad", r.stdout)
+            self.assertEqual(list(relay.registry.glob("*.json")), [])
+
+    def test_budget_gate_refuses_before_touching_bus_or_vendor(self):
+        with StubServer() as s:
+            cfg = make_db(self.d, {"lanes": [
+                {"name": "A", "harness": "http", "model": "speaker_a",
+                 "base_url": s.url, "price_per_mtok": 100.0, "max_tokens": 2000},
+                {"name": "B", "harness": "http", "model": "speaker_b",
+                 "base_url": s.url, "price_per_mtok": 100.0, "max_tokens": 2000},
+            ]})
+            r = self._run(
+                cfg, "--mailbus", "--max-spend", "0.001",
+                "--bus-socket", str(self.d / "never-touched.sock"),
+                "Expensive brief",
+            )
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("exceeds budget", r.stderr)
+            self.assertEqual(s.srv.requests, [])
+
+    def test_mailbus_seed_and_revise_chaining(self):
+        prior = self.d / "prior.json"
+        prior.write_text(json.dumps({"brief": "seeded question", "results": [
+            {"lane": "Alpha", "answer": "alpha round 1", "model": "speaker_a", "harness": "http"},
+            {"lane": "Beta", "answer": "beta round 1", "model": "speaker_b", "harness": "http"},
+        ]}))
+        with StubServer() as s, _MockMailbusRelay(self.d / "bus-seed") as relay:
+            cfg = make_db(self.d, {"lanes": [
+                {"name": "Alpha", "harness": "http", "model": "speaker_a", "base_url": s.url},
+                {"name": "Beta", "harness": "http", "model": "speaker_b", "base_url": s.url},
+            ]})
+            r = self._run(
+                cfg, "--mailbus", "--mailbus-seed", str(prior), "--bus-turns", "1",
+                "--bus-socket", str(relay.sock_path),
+                "--bus-registry", str(relay.registry),
+                "focus on tradeoffs",
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("ROUND 2 — closings after live AgentMailBus deliberation", r.stdout)
+            first_req = s.srv.requests[0]["messages"][-1]["content"]
+            self.assertIn("alpha round 1", first_req)
+            self.assertIn("focus on tradeoffs", first_req)
+            (t,) = list(self.tdir.glob("*-mailbus-*.json"))
+            data = json.loads(t.read_text())
+            self.assertEqual(data["round"], 2)
+            self.assertEqual(data["brief"], "seeded question")
+            r2 = self._run(cfg, "--each", "--revise", str(t), "--no-transcript")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("ROUND 3", r2.stdout)
+
+    @needs_agentmailbus
+    def test_real_agentmailbus_broker_and_relay_end_to_end(self):
+        """Boot an actual AgentMailBus Broker + Relay and run --mailbus end-to-end."""
+        import asyncio
+        from agentmailbus.broker import Broker
+        from agentmailbus.net import parse_allow
+        from agentmailbus.relay import Relay
+        from agentmailbus.store import BrokerStore, SeenStore
+
+        bus_dir = self.d / "real-bus"
+        bus_dir.mkdir(mode=0o700)
+        sock_path = bus_dir / "relay.sock"
+        reg_dir = bus_dir / "sessions"
+        ready = threading.Event()
+        stop_ev = threading.Event()
+        exc_box: list[BaseException] = []
+
+        def run_bus():
+            async def main_loop():
+                bstore = BrokerStore(bus_dir / "broker.db")
+                seen = SeenStore(bus_dir / "relay.db")
+                broker = Broker(bstore, "test-tok", parse_allow(["127.0.0.1/32"]), "127.0.0.1", 0)
+                await broker.start()
+                port = broker.server.sockets[0].getsockname()[1]
+                relay = Relay(
+                    url=f"ws://127.0.0.1:{port}",
+                    token="test-tok",
+                    host_id="testbox",
+                    socket_path=sock_path,
+                    registry=reg_dir,
+                    seen=seen,
+                )
+                rtask = asyncio.create_task(relay.run())
+                try:
+                    await asyncio.wait_for(relay.connected.wait(), timeout=10.0)
+                    ready.set()
+                    while not stop_ev.is_set():
+                        await asyncio.sleep(0.1)
+                finally:
+                    await relay.close()
+                    await rtask
+                    await broker.stop()
+                    bstore.conn.close()
+                    seen.conn.close()
+
+            try:
+                asyncio.run(main_loop())
+            except BaseException as exc:  # noqa: BLE001
+                exc_box.append(exc)
+                ready.set()
+
+        t = threading.Thread(target=run_bus, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(ready.wait(timeout=15.0))
+            self.assertEqual(exc_box, [])
+            with StubServer() as s:
+                cfg = make_db(self.d, {"lanes": [
+                    {"name": "Alpha", "harness": "http", "model": "speaker_a", "base_url": s.url},
+                    {"name": "Beta", "harness": "http", "model": "speaker_b", "base_url": s.url},
+                ]})
+                r = self._run(
+                    cfg, "--mailbus", "--bus-turns", "2",
+                    "--bus-socket", str(sock_path),
+                    "--bus-registry", str(reg_dir),
+                    "--json", "Real AgentMailBus end-to-end test",
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                out = json.loads(r.stdout)
+                self.assertEqual(len(out["results"]), 2)
+                self.assertEqual(len(out["bus_messages"]), 4)
+                reqs = [q["messages"][-1]["content"] for q in s.srv.requests]
+                self.assertTrue(any("speaker_a spoke 1" in req for req in reqs))
+                self.assertTrue(any("speaker_b spoke 1" in req for req in reqs))
+                self.assertEqual(list(reg_dir.glob("*.json")), [])
+        finally:
+            stop_ev.set()
+            t.join(timeout=10.0)
+            self.assertEqual(exc_box, [])
 
 
 if __name__ == "__main__":
